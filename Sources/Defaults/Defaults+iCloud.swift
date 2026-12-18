@@ -570,7 +570,7 @@ extension iCloudSynchronizer {
 
 			if
 				let localTimestamp = self.timestamp(forKey: key, source: .local),
-				localTimestamp >= remoteTimestamp
+				localTimestamp.timeIntervalSinceReferenceDate >= remoteTimestamp.timeIntervalSinceReferenceDate
 			{ // swiftlint:disable:this opening_brace
 				continue
 			}
