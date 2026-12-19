@@ -4,6 +4,11 @@ import Testing
 
 private final class MockStorage: DefaultsKeyValueStore {
 	private var pairs: [String: Any] = [:]
+	private var writes: [String: Int] = [:]
+
+	func writeCount(forKey key: String) -> Int {
+		queue.sync { writes[key, default: 0] }
+	}
 	private let queue = DispatchQueue(label: "a")
 
 	func data<T>(forKey aKey: String) -> T? {
@@ -34,6 +39,7 @@ private final class MockStorage: DefaultsKeyValueStore {
 	func set(_ anObject: Any?, forKey aKey: String) {
 		queue.sync {
 			pairs[aKey] = anObject
+			writes[aKey, default: 0] += 1
 		}
 	}
 
@@ -46,6 +52,7 @@ private final class MockStorage: DefaultsKeyValueStore {
 	func removeAll() {
 		queue.sync {
 			pairs.removeAll()
+			writes.removeAll()
 		}
 	}
 
@@ -77,6 +84,43 @@ final class DefaultsICloudTests {
 
 	private func updateMockStorage(key: String, value: some Any, _ date: Date? = nil) {
 		mockStorage.set([date ?? Date(), value], forKey: key)
+	}
+
+	@Test
+	func concurrentFirstAccessKeepsAllKeysAndOneObserverPerKey() async {
+		let keys = (0..<64).map { Defaults.Key<Int>("concurrent_\($0)", default: 0, suite: suite) }
+		DispatchQueue.concurrentPerform(iterations: 512) { index in
+			let key = keys[index % keys.count]
+			_ = Defaults.Key<Int>(key.name, default: 0, suite: key.suite, iCloud: true)
+		}
+		#expect(Defaults.iCloud.keys == Set<Defaults.Keys>(keys))
+		Defaults[keys[0]] = 1
+		await Defaults.iCloud.waitForSyncCompletion()
+		#expect(mockStorage.writeCount(forKey: keys[0].name) == 1)
+	}
+
+	@Test
+	func concurrentRemovalAndRegistrationCanRestartObservation() async {
+		let keys = (0..<32).map { Defaults.Key<Int>("restart_\($0)", default: 0, suite: suite) }
+		DispatchQueue.concurrentPerform(iterations: 512) { index in
+			let key = keys[index % keys.count]
+			switch index / keys.count % 4 {
+			case 0: Defaults.iCloud.add(key)
+			case 1: Defaults.iCloud.remove(key)
+			case 2: Defaults.iCloud.remove([key])
+			default: Defaults.iCloud.removeAll()
+			}
+		}
+		Defaults.iCloud.removeAll()
+		#expect(Defaults.iCloud.keys.isEmpty)
+		let key = keys[0]
+		Defaults.iCloud.add(key)
+		Defaults.iCloud.remove(key)
+		Defaults.iCloud.add(key)
+		Defaults[key] = 42
+		await Defaults.iCloud.waitForSyncCompletion()
+		#expect(mockStorage.data(forKey: key.name) == 42)
+		#expect(mockStorage.writeCount(forKey: key.name) == 1)
 	}
 
 	@Test

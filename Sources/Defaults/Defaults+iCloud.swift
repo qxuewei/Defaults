@@ -234,44 +234,52 @@ final class iCloudSynchronizer {
 	*/
 	private let backgroundQueue = TaskQueue(priority: .utility)
 
-	/**
-	A thread-safe `keys` that manage the keys to be synced.
-	*/
-	@_DefaultsAtomic(value: []) private(set) var keys: Set<Defaults.Keys>
+	// Serialize KVO installation and removal, but let callbacks read the registry
+	// without acquiring the lifecycle lock. Never call KVO under the registry lock.
+	private let registrationLock: Lock = .make()
+	@_DefaultsAtomic(value: [:]) private var observations: [Defaults.Keys: Defaults.DefaultsObservation]
 
-	/**
-	A thread-safe synchronization status monitor for `keys`.
-	*/
+	var keys: Set<Defaults.Keys> {
+		Set(observations.keys)
+	}
+
 	@_DefaultsAtomic(value: []) private var remoteSyncingKeys: Set<Defaults.Keys>
 
-	// TODO: Replace it with async stream when Swift supports custom executors.
-	private lazy var localKeysMonitor: Defaults.CompositeDefaultsObservation = .init { [weak self] pair, _ in
-		guard
-			let self,
-			let suite = pair.suite,
-			let key = keys.first(where: { $0.name == pair.key && $0.suite == suite }),
-			// Prevent triggering local observation when syncing from remote.
-			!remoteSyncingKeys.contains(key)
-		else {
-			return
+	private func register(_ key: Defaults.Keys) -> Bool {
+		registrationLock.lock()
+		defer { registrationLock.unlock() }
+
+		guard observations[key] == nil else {
+			return false
 		}
 
-		enqueue {
-			self.recordTimestamp(forKey: key, timestamp: Self.timestamp, source: .local)
-			await self.syncKey(key, source: .local)
+		let observation = Defaults.DefaultsObservation(key: key) { [weak self] _, _ in
+			guard
+				let self,
+				observations[key] != nil,
+				!remoteSyncingKeys.contains(key)
+			else {
+				return
+			}
+
+			enqueue {
+				self.recordTimestamp(forKey: key, timestamp: Self.timestamp, source: .local)
+				await self.syncKey(key, source: .local)
+			}
 		}
+
+		_observations.modify { $0[key] = observation }
+		observation.start(options: [])
+		return true
 	}
 
 	/**
 	Add new key and start to observe its changes.
 	*/
 	func add<Value: Defaults.Serializable>(_ key: Defaults.Key<Value>) {
-		let (isInserted, _) = self.keys.insert(key)
-		guard isInserted else {
+		guard register(key) else {
 			return
 		}
-
-		localKeysMonitor.add(key: key)
 
 		// If the local value is the default value, only sync from remote, since all devices should already have the default value.
 		if key._isDefaultValue {
@@ -290,8 +298,7 @@ final class iCloudSynchronizer {
 	*/
 	func remove<each Value>(_ keys: repeat Defaults.Key<each Value>) {
 		for key in repeat (each keys) {
-			self.keys.remove(key)
-			localKeysMonitor.remove(key: key)
+			remove([key])
 		}
 	}
 
@@ -299,10 +306,12 @@ final class iCloudSynchronizer {
 	Remove the keys and stop the observation.
 	*/
 	func remove(_ keys: [Defaults._AnyKey]) {
-		self.keys.subtract(keys)
+		registrationLock.lock()
+		defer { registrationLock.unlock() }
 
 		for key in keys {
-			localKeysMonitor.remove(key: key)
+			let observation = _observations.modify { $0.removeValue(forKey: key) }
+			observation?.invalidate()
 		}
 	}
 
@@ -310,8 +319,13 @@ final class iCloudSynchronizer {
 	Remove all sync keys.
 	*/
 	func removeAll() {
-		localKeysMonitor.invalidate()
-		_keys.modify { $0.removeAll() }
+		registrationLock.lock()
+		defer { registrationLock.unlock() }
+
+		let previous = _observations.swap([:])
+		for observation in previous.values {
+			observation.invalidate()
+		}
 		_remoteSyncingKeys.modify { $0.removeAll() }
 	}
 
